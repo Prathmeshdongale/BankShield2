@@ -1,20 +1,25 @@
 /**
- * featureService.js — Compute ML feature vector from live DB data.
+ * featureService.js -- Build the ML feature payload for the new credit-card
+ * fraud pipeline (XGBoost trained on credit_card_fraud.parquet).
  *
- * Called post-commit (after the transaction row exists) to build the 18-field
- * payload sent to the ML service's /predict endpoint.
+ * Maps live transaction + account data from the BankShield DB into the
+ * 31-feature schema expected by POST /predict on the FastAPI ML service.
  *
- * Features computed:
- *   velocity_1h          — transaction count in last 60 min for the account
- *   velocity_24h         — transaction count in last 24 h
- *   amount_sum_1h        — total spend in last 60 min
- *   distinct_merchants_24h — unique merchant categories in last 24 h
- *   account_mean_txn     — 90-day historical mean transaction amount
- *   account_std_txn      — 90-day historical std deviation
- *   account_balance      — current account balance
- *   is_new_device        — true if device fingerprint not seen in last 30 days
- *   country_mismatch     — true if txn country ≠ most recent known country
- *   (all other fields)   — passed through from the transaction row
+ * Feature schema (31 features):
+ *   Numeric  (9): transaction_amount, avg_amount_deviation_sigma,
+ *                 geo_velocity_kmh, geo_distance_km, session_duration_sec,
+ *                 cards_on_device_30d, failed_attempts_before_success,
+ *                 account_age_days, chargeback_history_count
+ *   Categorical (22): transaction_amount_bin, merchant_category,
+ *                     merchant_risk_score, merchant_category_vs_history,
+ *                     geo_velocity_bin, geo_distance_bin, merchant_location,
+ *                     country_consistency, ip_address_type,
+ *                     device_fingerprint_match, session_duration_bin,
+ *                     network_carrier_type, cvv_match_status,
+ *                     three_ds_auth_result, tokenization_used,
+ *                     transaction_velocity_1h, time_of_transaction,
+ *                     account_credential_change_recency, card_present_cnp,
+ *                     order_shipping_speed, segment, customer_type
  */
 
 import { logger } from '../utils/logger.js';
@@ -31,43 +36,129 @@ import {
 } from '../db/queries/fraudQueries.js';
 import { getAccountBalance } from '../db/queries/accountQueries.js';
 
-// Merchant category → risk tier mapping (mirrors ML training data)
-const HIGH_RISK_MERCHANTS = new Set([
-  'crypto','cryptocurrency','wire_transfer','money_transfer',
-  'foreign_exchange','fx','gambling','gaming','luxury',
-  'jewellery','electronics','airline','travel',
-]);
-const MEDIUM_RISK_MERCHANTS = new Set([
-  'retail','clothing','food','restaurant','entertainment',
-  'subscription','streaming',
-]);
+// ── Helpers ───────────────────────────────────────────────────────────────────
 
-function merchantRisk(category) {
-  if (!category) return 0;
-  const c = category.toLowerCase().replace(/[\s\-]/g, '_');
-  if ([...HIGH_RISK_MERCHANTS].some(h => c.includes(h))) return 2;
-  if ([...MEDIUM_RISK_MERCHANTS].some(m => c.includes(m))) return 1;
-  return 0;
+function amountBin(amount) {
+  if (amount <  1_000) return 'low';
+  if (amount < 10_000) return 'medium';
+  if (amount < 50_000) return 'high';
+  return 'very_high';
+}
+
+function merchantRiskScore(category) {
+  const c = (category || '').toLowerCase();
+  if (['crypto','gambling','wire_transfer','foreign_exchange','money_transfer'].some(x => c.includes(x)))
+    return 'very_high_risk';
+  if (['travel','airline','electronics','luxury','jewellery'].some(x => c.includes(x)))
+    return 'high_risk';
+  if (['retail','clothing','food','restaurant','entertainment'].some(x => c.includes(x)))
+    return 'medium_risk';
+  return 'low_risk';
+}
+
+function merchantCategoryVsHistory(isNewBeneficiary, txnCount) {
+  if (txnCount === 0)   return 'no_history';
+  if (isNewBeneficiary) return 'never_before_category';
+  if (txnCount <= 2)    return 'rare_category';
+  if (txnCount <= 10)   return 'occasional_category';
+  return 'frequent_category';
+}
+
+function geoVelocityBin(kmh) {
+  if (kmh > 900) return 'impossible';
+  if (kmh > 200) return 'fast';
+  return 'normal';
+}
+
+function geoDistanceBin(km) {
+  if (km < 1)    return 'same_location';
+  if (km < 500)  return 'short';
+  return 'long';
+}
+
+function merchantLocation(txnCountry, homeCountry, lastCountry) {
+  if (!txnCountry || txnCountry === homeCountry) return 'home_city';
+  if (txnCountry === lastCountry)               return 'same_country';
+  return 'foreign_far';
+}
+
+function countryConsistency(txnCountry, homeCountry, lastCountry) {
+  if (!txnCountry || txnCountry === homeCountry) return 'same_country';
+  if (txnCountry === lastCountry)               return 'frequent_travel_country';
+  return 'new_country';
+}
+
+function ipAddressType(ip) {
+  if (!ip) return 'residential';
+  if (ip.startsWith('10.') || ip.startsWith('192.168.') || ip.startsWith('172.')) return 'corporate';
+  return 'residential';
+}
+
+function deviceFingerprintMatch(isNewDevice) {
+  return isNewDevice ? 'new_device' : 'known_device';
+}
+
+function sessionDurationBin(sec) {
+  if (sec < 2)   return 'bot_speed';
+  if (sec < 10)  return 'very_fast';
+  if (sec < 120) return 'normal';
+  return 'slow';
+}
+
+function networkCarrierType(channel) {
+  const c = (channel || '').toLowerCase();
+  if (c === 'atm') return 'mobile_data';
+  if (['neft','rtgs','imps'].includes(c)) return 'corporate_vpn';
+  return 'wifi';
+}
+
+function velocityBin(vel1h) {
+  if (vel1h >= 10) return 'burst_pattern';
+  if (vel1h >= 5)  return '5x_baseline';
+  if (vel1h >= 2)  return '2x_baseline';
+  return 'within_normal';
+}
+
+function timeOfTransaction(hour) {
+  if (hour >= 0  && hour < 6)  return 'late_night_0_5';
+  if (hour >= 6  && hour < 12) return 'morning_6_12';
+  if (hour >= 12 && hour < 18) return 'afternoon_12_18';
+  return 'evening_18_24';
+}
+
+function cardPresentCnp(channel) {
+  const c = (channel || '').toLowerCase();
+  if (c === 'atm')      return 'card_present_swipe';
+  if (c === 'pos')      return 'card_present_chip';
+  if (c === 'upi')      return 'contactless';
+  if (c === 'web')      return 'cnp_online';
+  return 'cnp_online';
+}
+
+function orderShippingSpeed(channel) {
+  const c = (channel || '').toLowerCase();
+  if (c === 'atm' || c === 'pos') return 'in_store_pickup';
+  return 'standard';
 }
 
 /**
- * Build the ML feature payload for a completed transaction.
+ * Build the 31-feature ML payload for the credit-card fraud model.
  *
- * @param {object} txn  — transaction row from DB (RETURNING *)
- * @param {object} meta — { deviceFingerprint, location: { city, country } }
- * @returns {object}    — 18-field payload matching TransactionFeatures schema
+ * @param {object} txn   - transaction DB row
+ * @param {object} ctx   - { account, card, channel, amount, meta }
+ * @param {object} client - optional DB client for sub-queries
  */
-export const buildFeatureVector = async (txn, meta = {}) => {
-  const accountId    = txn.source_account_id ?? txn.destination_account_id;
-  const amount       = parseFloat(txn.amount);
-  const hour         = new Date(txn.created_at ?? Date.now()).getUTCHours();
-  const dow          = new Date(txn.created_at ?? Date.now()).getUTCDay();
-  const channel      = txn.channel ?? 'api';
-  const merchantCat  = txn.merchant_category ?? txn.merchant_name ?? '';
-  const deviceFp     = meta.deviceFingerprint ?? txn.device_fingerprint ?? null;
-  const txnCountry   = meta.location?.country ?? txn.location_country ?? null;
+export const buildFeatureVector = async (txn, ctx = {}, client = null) => {
+  const accountId   = txn.source_account_id ?? txn.destination_account_id;
+  const amount      = parseFloat(ctx.amount ?? txn.amount);
+  const channel     = ctx.channel ?? txn.channel ?? 'api';
+  const merchantCat = txn.merchant_category ?? txn.merchant_name ?? '';
+  const deviceFp    = ctx.meta?.deviceFp ?? txn.device_fingerprint ?? null;
+  const txnCountry  = ctx.meta?.location?.country ?? txn.location_country ?? null;
+  const hour        = new Date(txn.created_at ?? Date.now()).getUTCHours();
+  const account     = ctx.account ?? null;
 
-  // Fetch all DB-derived signals in parallel
+  // ── Parallel DB queries ───────────────────────────────────────────────────
   const [
     vel1h,
     vel24h,
@@ -79,7 +170,6 @@ export const buildFeatureVector = async (txn, meta = {}) => {
     lastSeen,
     degreeOut7d,
     fanOut1h,
-    roundTripFlag,
   ] = await Promise.all([
     countRecentTransactions(accountId, 60),
     countRecentTransactions(accountId, 1440),
@@ -91,67 +181,89 @@ export const buildFeatureVector = async (txn, meta = {}) => {
     getLastSeenDeviceAndCountry(accountId),
     getDegreeOut7d(accountId),
     getFanOut1h(accountId),
-    getRoundTripFlag(accountId, txn.destination_account_id ?? null),
   ]).catch((err) => {
-    // Never crash the flow on feature computation errors
     logger.warn(`[featureService] partial failure: ${err.message}`);
-    return [1, 3, amount, 1, { meanAmount: amount, stdAmount: amount * 0.5, txnCount: 0 },
-            null, new Set(), null, 0, 0, 0];
+    return [1, 3, amount, 1,
+            { meanAmount: amount, stdAmount: amount * 0.5, txnCount: 0 },
+            null, new Set(), null, 1, 0];
   });
 
-  const accountBalance = parseFloat(balanceRow?.balance ?? 0);
+  const accountBalance = parseFloat(balanceRow?.balance ?? account?.balance ?? 0);
   const isNewDevice    = deviceFp ? !knownDevices.has(deviceFp) : false;
-
-  // Country mismatch: compare current txn country to last known country
   const lastCountry    = lastSeen?.location_country ?? null;
-  const countryMismatch = !!(txnCountry && lastCountry && txnCountry !== lastCountry);
+  const homeCountry    = account?.country ?? lastCountry ?? null;
 
-  const features = {
-    // Required
-    amount,
+  // Derived sigma: how many std deviations from mean
+  const meanAmt  = stats.meanAmount || amount;
+  const stdAmt   = stats.stdAmount  || (amount * 0.5) || 1;
+  const sigma    = Math.min(Math.max((amount - meanAmt) / (stdAmt + 1), -5), 10);
 
-    // Temporal
-    hour_of_day              : hour,
-    day_of_week              : dow,
+  // Account age in days
+  const createdAt    = account?.created_at ?? account?.opened_at ?? null;
+  const accountAgeDays = createdAt
+    ? Math.floor((Date.now() - new Date(createdAt).getTime()) / 86_400_000)
+    : 365;
 
-    // Account context
-    account_balance          : accountBalance,
-    account_mean_txn         : stats.meanAmount  || amount,
-    account_std_txn          : stats.stdAmount   || (amount * 0.5),
+  // Chargeback count from stats
+  const chargebackCount = stats.chargebackCount ?? 0;
 
-    // Velocity
-    velocity_1h              : vel1h,
-    velocity_24h             : vel24h,
-    amount_sum_1h            : amtSum1h,
-    distinct_merchants_24h   : distinctMerch24h,
+  // Cards on device: use degreeOut7d as proxy
+  const cardsOnDevice = Math.min(degreeOut7d, 10);
 
-    // Merchant / context
-    merchant_category        : merchantCat,
-    country_mismatch         : countryMismatch,
-    is_new_device            : isNewDevice,
-    is_new_beneficiary       : false,   // populated by caller if known
+  // Session duration: use a rough estimate from channel
+  const sessionSec = channel === 'web' ? 45 : channel === 'mobile' ? 30 : 5;
 
-    // Card / channel
-    card_type                : txn.card_type   ?? 'debit',
-    channel                  : channel,
+  // ── Build the 31-feature payload ──────────────────────────────────────────
+  const payload = {
+    // ── Numeric (9) ──────────────────────────────────────────────────────────
+    transaction_amount             : amount,
+    avg_amount_deviation_sigma     : parseFloat(sigma.toFixed(3)),
+    geo_velocity_kmh               : 0.0,          // not available in real-time
+    geo_distance_km                : 0.0,          // not available in real-time
+    session_duration_sec           : sessionSec,
+    cards_on_device_30d            : cardsOnDevice,
+    failed_attempts_before_success : 0,            // from auth logs (not available)
+    account_age_days               : accountAgeDays,
+    chargeback_history_count       : chargebackCount,
 
-    // Graph / network features (new)
-    degree_out_7d            : degreeOut7d,    // unique destinations in 7 days
-    fan_out_1h               : fanOut1h,       // unique destinations in 1 hour
-    round_trip_flag          : roundTripFlag,  // 1 if A→B→A pattern detected
+    // ── Categorical (22) ─────────────────────────────────────────────────────
+    transaction_amount_bin           : amountBin(amount),
+    merchant_category                : merchantCat || 'retail',
+    merchant_risk_score              : merchantRiskScore(merchantCat),
+    merchant_category_vs_history     : merchantCategoryVsHistory(false, stats.txnCount ?? 0),
+    geo_velocity_bin                 : 'normal',
+    geo_distance_bin                 : 'same_location',
+    merchant_location                : merchantLocation(txnCountry, homeCountry, lastCountry),
+    country_consistency              : countryConsistency(txnCountry, homeCountry, lastCountry),
+    ip_address_type                  : ipAddressType(txn.ip_address),
+    device_fingerprint_match         : deviceFingerprintMatch(isNewDevice),
+    session_duration_bin             : sessionDurationBin(sessionSec),
+    network_carrier_type             : networkCarrierType(channel),
+    cvv_match_status                 : 'cvv2_match',
+    three_ds_auth_result             : 'frictionless_pass',
+    tokenization_used                : 'emv_chip_token',
+    transaction_velocity_1h          : velocityBin(vel1h),
+    time_of_transaction              : timeOfTransaction(hour),
+    account_credential_change_recency: 'no_recent_change',
+    card_present_cnp                 : cardPresentCnp(channel),
+    order_shipping_speed             : orderShippingSpeed(channel),
+    segment                          : 'B_regular',
+    customer_type                    : 'customer_based',
 
-    // Pass-through for logging
-    source_account_id        : txn.source_account_id ?? null,
-    destination_account_id   : txn.destination_account_id ?? null,
-    ip_address               : txn.ip_address ?? null,
+    // ── Pass-through for logging ──────────────────────────────────────────────
+    source_account_id      : txn.source_account_id ?? null,
+    destination_account_id : txn.destination_account_id ?? null,
+    ip_address             : txn.ip_address ?? null,
+    channel,
+    amount,                // legacy alias
   };
 
   logger.debug(
-    `[featureService] txn=${txn.id} vel1h=${vel1h} vel24h=${vel24h} ` +
-    `newDevice=${isNewDevice} countryMismatch=${countryMismatch} ` +
-    `balanceRatio=${(amount / (accountBalance + 1)).toFixed(2)} ` +
-    `degreeOut7d=${degreeOut7d} fanOut1h=${fanOut1h} roundTrip=${roundTripFlag}`
+    `[featureService] txn=${txn.id} amt=${amount} ` +
+    `vel1h=${vel1h} deviceNew=${isNewDevice} ` +
+    `amtBin=${payload.transaction_amount_bin} ` +
+    `mRisk=${payload.merchant_risk_score} vel1hBin=${payload.transaction_velocity_1h}`
   );
 
-  return features;
+  return payload;
 };

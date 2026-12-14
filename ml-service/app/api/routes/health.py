@@ -31,15 +31,10 @@ _SERVICE_START = time.monotonic()
     tags                = ["Health"],
 )
 async def health_check() -> HealthResponse:
-    model_loaded   = fraud_detector.model is not None
-    model_version  = (
-        fraud_detector.model.get_params().get("n_estimators", "?")
-        if model_loaded else "none"
-    )
-    # Use the model version string from the detector itself
-    mv_str   = "xgboost-v2.0" if model_loaded else "heuristic-baseline-v2"
-    n_feats  = len(fraud_detector.preprocessor.feature_names)
-    threshold = fraud_detector.flag_threshold
+    model_loaded   = fraud_detector.pipeline is not None
+    model_version  = "xgboost-credit-card-v1.0" if model_loaded else "heuristic-baseline"
+    n_feats        = len(fraud_detector.feature_names)
+    threshold      = fraud_detector.flag_threshold
     uptime    = round(time.monotonic() - _SERVICE_START, 1)
 
     _log.debug("[health] uptime=%.1fs  model_loaded=%s", uptime, model_loaded)
@@ -49,7 +44,7 @@ async def health_check() -> HealthResponse:
         service        = settings.PROJECT_NAME,
         version        = settings.VERSION,
         model_loaded   = model_loaded,
-        model_version  = mv_str,
+        model_version  = model_version,
         model_features = n_feats,
         threshold      = round(threshold, 4),
         uptime_seconds = uptime,

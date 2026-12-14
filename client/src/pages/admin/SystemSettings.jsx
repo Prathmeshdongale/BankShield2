@@ -102,7 +102,7 @@ const SystemSettings = () => {
           <div className="grid gap-4 sm:grid-cols-3">
             <div className="p-3 bg-gray-50 dark:bg-gray-900/50 rounded-lg">
               <div className="text-sm font-medium text-gray-900 dark:text-white">Model Engine</div>
-              <div className="text-xs text-gray-500 dark:text-gray-400 mt-1">XGBoost + SHAP TreeExplainer</div>
+              <div className="text-xs text-gray-500 dark:text-gray-400 mt-1">XGBoost + sklearn Pipeline + SHAP</div>
             </div>
             <div className="p-3 bg-gray-50 dark:bg-gray-900/50 rounded-lg">
               <div className="text-sm font-medium text-gray-900 dark:text-white">Active Version</div>
@@ -110,7 +110,7 @@ const SystemSettings = () => {
             </div>
             <div className="p-3 bg-gray-50 dark:bg-gray-900/50 rounded-lg">
               <div className="text-sm font-medium text-gray-900 dark:text-white">Feature Vector</div>
-              <div className="text-xs text-gray-500 dark:text-gray-400 mt-1">18 signals (Velocity, Amount, Context)</div>
+              <div className="text-xs text-gray-500 dark:text-gray-400 mt-1">31 signals (9 numeric + 22 categorical)</div>
             </div>
           </div>
           

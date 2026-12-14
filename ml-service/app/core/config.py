@@ -3,8 +3,8 @@ from pathlib import Path
 from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).resolve().parents[2]
-DEFAULT_MODEL_DIR = str(BASE_DIR / "saved_models")
-DEFAULT_MODEL_FILE = str(BASE_DIR / "saved_models" / "xgboost_fraud_model.joblib")
+DEFAULT_MODEL_DIR  = str(BASE_DIR / "saved_models")
+DEFAULT_MODEL_FILE = str(BASE_DIR / "saved_models" / "fraud_pipeline.joblib")
 
 
 class Settings(BaseModel):

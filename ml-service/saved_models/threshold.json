@@ -1,4 +1,1 @@
-{
-  "threshold": 0.3847264349460602,
-  "strategy": "f2"
-}
+{"threshold": 0.8704, "strategy": "f2", "model": "XGBoost", "run_id": "c22d3779727144faa1658164d21b924b"}
