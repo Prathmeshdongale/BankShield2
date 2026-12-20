@@ -1,0 +1,14 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Auto-update PROJECT_INFO metrics on model retrain",
+      "trigger": "PostFileSave",
+      "matcher": "training_metrics\\.json$",
+      "action": {
+        "type": "agent",
+        "prompt": "The file ml-service/trained_models/training_metrics.json was just saved — this means the model was retrained. Read that JSON file and update PROJECT_INFO.md sections 6 (MLflow Experiment table, confusion matrix, Why XGBoost Won, Run IDs) and section 7 (threshold value from saved_models/threshold.json) with the new values from the JSON. Also append a new row to section 12 (Change Log) with today's date and \"Model retrained — updated metrics in PROJECT_INFO.md\". Keep all other sections exactly as they are."
+      }
+    }
+  ]
+}
